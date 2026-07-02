@@ -340,6 +340,55 @@ FROM {database}.index_usage
             "account_id",
         ],
     },
+    {
+        "id_suffix": "user-adoption",
+        "name": "User Adoption",
+        "description": (
+            "Every licensed Amazon Quick user joined against activity, including "
+            "users who have never used Quick, so adoption rate and unused "
+            "licenses can be measured against the full licensed population"
+        ),
+        "sql": """
+SELECT
+    user_arn,
+    user_name,
+    email,
+    role,
+    identity_type,
+    namespace,
+    chat_sessions,
+    total_hours,
+    first_activity_time,
+    last_activity_time,
+    event_time,
+    adoption_status,
+    is_active,
+    account_id
+FROM {database}.user_adoption
+""",
+        "input_columns": [
+            {"Name": "user_arn", "Type": "STRING"},
+            {"Name": "user_name", "Type": "STRING"},
+            {"Name": "email", "Type": "STRING"},
+            {"Name": "role", "Type": "STRING"},
+            {"Name": "identity_type", "Type": "STRING"},
+            {"Name": "namespace", "Type": "STRING"},
+            {"Name": "chat_sessions", "Type": "INTEGER"},
+            {"Name": "total_hours", "Type": "DECIMAL"},
+            {"Name": "first_activity_time", "Type": "DATETIME"},
+            {"Name": "last_activity_time", "Type": "DATETIME"},
+            {"Name": "event_time", "Type": "DATETIME"},
+            {"Name": "adoption_status", "Type": "STRING"},
+            {"Name": "is_active", "Type": "INTEGER"},
+            {"Name": "account_id", "Type": "STRING"},
+        ],
+        "projected_columns": [
+            "user_name", "email", "role", "adoption_status", "is_active",
+            "chat_sessions", "total_hours", "first_activity_time",
+            "last_activity_time", "event_time", "identity_type",
+            "namespace", "account_id",
+        ],
+    },
 ]
 
 
@@ -421,6 +470,21 @@ TOPIC_COLUMNS = {
         {"ColumnName": "user_name", "ColumnFriendlyName": "User", "ColumnDescription": "User associated with the index usage event", "ColumnSynonyms": ["person", "employee", "who", "owner"], "IsIncludedInTopic": True, "SemanticType": {"TypeName": "PERSON"}},
         {"ColumnName": "account_id", "ColumnFriendlyName": "Account Id", "IsIncludedInTopic": False},
     ],
+    "user-adoption": [
+        {"ColumnName": "user_name", "ColumnFriendlyName": "User", "ColumnDescription": "Licensed Amazon Quick user", "ColumnSynonyms": ["person", "employee", "who", "licensed user"], "IsIncludedInTopic": True, "SemanticType": {"TypeName": "PERSON"}},
+        {"ColumnName": "adoption_status", "ColumnFriendlyName": "Adoption Status", "ColumnDescription": "Whether the licensed user has ever used Quick: Active or Never Used", "ColumnSynonyms": ["status", "active or not", "used or unused", "activation status", "adopted"], "IsIncludedInTopic": True, "SemanticType": {"TypeName": "CATEGORY"}},
+        {"ColumnDataRole": "MEASURE", "ColumnName": "is_active", "ColumnFriendlyName": "Adoption Rate", "ColumnDescription": "1 if the user has used Quick, else 0. Averaging this column across the roster yields the adoption/activation rate.", "ColumnSynonyms": ["adoption rate", "activation rate", "percent active", "utilization", "percent adopted"], "IsIncludedInTopic": True, "Aggregation": "AVERAGE", "DefaultFormatting": {"DisplayFormat": "PERCENT"}},
+        {"ColumnDataRole": "MEASURE", "ColumnName": "chat_sessions", "ColumnFriendlyName": "Chat Sessions", "ColumnDescription": "Number of distinct chat sessions the user has had (0 if never used)", "ColumnSynonyms": ["sessions", "conversations", "chats"], "IsIncludedInTopic": True, "Aggregation": "SUM"},
+        {"ColumnDataRole": "MEASURE", "ColumnName": "total_hours", "ColumnFriendlyName": "Agent Hours", "ColumnDescription": "Total agent hours the user has consumed (0 if never used)", "ColumnSynonyms": ["hours", "usage hours", "consumption"], "IsIncludedInTopic": True, "Aggregation": "SUM"},
+        {"ColumnName": "first_activity_time", "ColumnFriendlyName": "First Activity", "ColumnDescription": "When the user first used Quick (blank if never used); tracks onboarding speed", "ColumnSynonyms": ["first seen", "onboarded", "activation date", "first use", "started"], "ColumnDataRole": "DIMENSION", "IsIncludedInTopic": True, "SemanticType": {"TypeName": "DATE"}, "TimeGranularity": "DAY"},
+        {"ColumnName": "last_activity_time", "ColumnFriendlyName": "Last Activity", "ColumnDescription": "When the user last used Quick (blank if never used)", "ColumnSynonyms": ["last seen", "most recent use", "last use"], "ColumnDataRole": "DIMENSION", "IsIncludedInTopic": True, "SemanticType": {"TypeName": "DATE"}, "TimeGranularity": "DAY"},
+        {"ColumnName": "event_time", "ColumnFriendlyName": "Event Time", "ColumnDescription": "Last activity time, used for the date-range filter", "ColumnSynonyms": ["date", "time", "when"], "ColumnDataRole": "DIMENSION", "IsIncludedInTopic": True, "SemanticType": {"TypeName": "DATE"}, "TimeGranularity": "DAY"},
+        {"ColumnName": "email", "ColumnFriendlyName": "Email", "ColumnDescription": "User email address", "ColumnSynonyms": ["email", "mail", "contact"], "IsIncludedInTopic": True},
+        {"ColumnName": "role", "ColumnFriendlyName": "Role", "ColumnDescription": "Quick Sight role (ADMIN, AUTHOR, READER, etc.)", "ColumnSynonyms": ["role", "permission", "license type"], "IsIncludedInTopic": True, "SemanticType": {"TypeName": "CATEGORY"}},
+        {"ColumnName": "identity_type", "ColumnFriendlyName": "Identity Type", "ColumnDescription": "Identity source (IAM, QUICKSIGHT, IAM Identity Center)", "ColumnSynonyms": ["identity", "auth type"], "IsIncludedInTopic": True, "SemanticType": {"TypeName": "CATEGORY"}},
+        {"ColumnName": "namespace", "ColumnFriendlyName": "Namespace", "IsIncludedInTopic": True},
+        {"ColumnName": "account_id", "ColumnFriendlyName": "Account Id", "IsIncludedInTopic": False},
+    ],
 }
 
 
@@ -468,7 +532,21 @@ CUSTOM_INSTRUCTIONS = (
     "Flow), or by service from Agent Hours (Research, Flow, "
     "Automation, Chat), or by api_feature from API Audit Trail.\n\n"
     "When the user asks about 'top users', use user_name from the "
-    "relevant dataset with DISTINCT_COUNT or SUM as appropriate."
+    "relevant dataset with DISTINCT_COUNT or SUM as appropriate.\n\n"
+    "For questions about adoption rate, activation rate, license "
+    "utilization, how many licensed users are active, who has never used "
+    "Quick, unused or wasted licenses, onboarding, or first-time activation: "
+    "use the User Adoption dataset. This dataset contains every licensed "
+    "user — including those who have never used Quick — so it is the only "
+    "dataset that can answer 'who is not using Quick'. The adoption_status "
+    "column has values: Active, Never Used. The is_active column is 1 for "
+    "active users and 0 otherwise; AVERAGE(is_active) is the adoption rate "
+    "and SUM(is_active) is the active user count. Filter adoption_status = "
+    "'Never Used' to list unused licenses. The first_activity_time column is "
+    "when each user first used Quick (blank if never used). Chat Activity "
+    "counts only users who were active, so use User Adoption — not Chat "
+    "Activity — whenever the question involves the full licensed population "
+    "or a rate/percentage of users."
 )
 
 
@@ -628,6 +706,45 @@ SHEET_DEFS = [
             {"visual_id": "idx-top-spaces", "column": "source_type", "values": ["SPACE"]},
         ],
     },
+    # ── Sheet 6: License Adoption ────────────────────────────────────────
+    # "What share of licensed users actually use Quick? Who never has?"
+    # Measured against the full licensed roster (quick_users) so unused
+    # licenses appear — activity logs alone cannot show never-used users.
+    {
+        "id_suffix": "license-adoption",
+        "name": "License Adoption",
+        "dataset": "user-adoption",
+        "visuals": [
+            _make_visual("adopt-kpi-licensed", "Licensed Users", "KPI",
+                         {"values": [{"field": "user_name", "agg": "DISTINCT_COUNT"}]}),
+            _make_visual("adopt-kpi-active", "Active Users", "KPI",
+                         {"values": [{"field": "is_active", "agg": "SUM"}]}),
+            _make_visual("adopt-kpi-rate", "Adoption Rate", "KPI",
+                         {"values": [{"field": "is_active", "agg": "AVERAGE"}]}),
+            _make_visual("adopt-status-split", "Active vs Never Used", "PIE",
+                         {"category": "adoption_status", "values": [{"field": "adoption_status", "agg": "COUNT"}]},
+                         drill_path=["adoption_status", "user_name"]),
+            _make_visual("adopt-by-role", "Adoption by Role", "BAR",
+                         {"category": "role", "values": [{"field": "adoption_status", "agg": "COUNT"}],
+                          "group": "adoption_status"},
+                         drill_path=["role", "adoption_status", "user_name"]),
+            _make_visual("adopt-onboarding", "New Active Users Over Time", "LINE",
+                         {"category": "first_activity_time", "values": [{"field": "user_name", "agg": "DISTINCT_COUNT"}]}),
+            _make_visual("adopt-unused", "Unused Licenses", "TABLE",
+                         {"category": "user_name",
+                          "extra_dimensions": ["email", "role", "identity_type", "last_activity_time"],
+                          "values": []}),
+            _make_visual("adopt-all-users", "All Licensed Users", "TABLE",
+                         {"category": "user_name",
+                          "extra_dimensions": ["email", "role", "adoption_status", "chat_sessions", "total_hours", "first_activity_time", "last_activity_time"],
+                          "values": [],
+                          "sort_desc": "total_hours"}),
+        ],
+        # Scope the Unused Licenses table to never-used users only.
+        "visual_filters": [
+            {"visual_id": "adopt-unused", "column": "adoption_status", "values": ["Never Used"]},
+        ],
+    },
 ]
 
 
@@ -728,11 +845,18 @@ def _build_measure(prefix, ds_suffix, spec):
     }
 
 
+# DATETIME columns across datasets. These must render as DateDimensionField
+# (not CategoricalDimensionField, which only accepts STRING) when used as a
+# visual category. event_time exists on every dataset; first_activity_time and
+# last_activity_time exist on the user-adoption dataset.
+DATE_DIMENSION_COLUMNS = ("event_time", "first_activity_time", "last_activity_time")
+
+
 def _build_dimension(prefix, ds_suffix, col_name):
     """Build a DimensionField for a category column."""
     fid = _build_field_id(prefix, ds_suffix, col_name)
     col = {"DataSetIdentifier": ds_suffix, "ColumnName": col_name}
-    if col_name in ("event_time",):
+    if col_name in DATE_DIMENSION_COLUMNS:
         return {"DateDimensionField": {"FieldId": fid, "Column": col, "DateGranularity": "DAY", "HierarchyId": fid}}
     return {"CategoricalDimensionField": {"FieldId": fid, "Column": col}}
 
@@ -763,14 +887,19 @@ def _build_visual_definition(prefix, ds_suffix, visual):
         "usage_group-COUNT": "Records",
         "consumed_index_size_gb-SUM": "Index Size (GB)",
         "consumed_source_size_gb-SUM": "Source Size (GB)",
+        "is_active-AVERAGE": "Adoption Rate",
+        "is_active-SUM": "Active Users",
+        "adoption_status-COUNT": "Licensed Users",
+        "chat_sessions-SUM": "Chat Sessions",
+        "total_hours-SUM": "Agent Hours",
     }
 
     # Build drill-down hierarchies
     column_hierarchies = []
 
     # Datetime category fields require DateTimeHierarchy for drill-down
-    if vtype not in ("KPI", "TABLE") and fw.get("category") == "event_time":
-        dt_field_id = _build_field_id(prefix, ds_suffix, "event_time")
+    if vtype not in ("KPI", "TABLE") and fw.get("category") in DATE_DIMENSION_COLUMNS:
+        dt_field_id = _build_field_id(prefix, ds_suffix, fw["category"])
         column_hierarchies.append({
             "DateTimeHierarchy": {
                 "HierarchyId": dt_field_id,
@@ -961,11 +1090,18 @@ def _build_visual_definition(prefix, ds_suffix, visual):
 def _build_grid_layout(prefix, sheet_def):
     """Build GridLayout elements for a sheet.
 
-    Layout rules (36-column grid):
-    - KPI visuals: row 0, split evenly across 36 columns, 6 rows tall
-    - Chart visuals: paired in 2-column layout, each 18 columns wide, 12 rows tall
-    - Table visuals: full width 36 columns, 12 rows tall
+    Dense layout on the 36-column grid so more fits on screen at once
+    (rather than two oversized visuals per row):
+    - KPI visuals: row 0, split evenly across 36 columns, 5 rows tall
+    - Chart visuals: 3 per row, 12 columns wide, 9 rows tall
+    - Table visuals: full width (36 columns), 10 rows tall
     """
+    KPI_ROWSPAN = 5
+    CHART_COLSPAN = 12   # 3 charts per 36-col row
+    CHART_ROWSPAN = 9
+    CHARTS_PER_ROW = 36 // CHART_COLSPAN
+    TABLE_ROWSPAN = 10
+
     elements = []
 
     # Collect KPIs and non-KPIs separately
@@ -974,26 +1110,28 @@ def _build_grid_layout(prefix, sheet_def):
 
     # KPIs: split row 0 evenly
     if kpis:
-        kpi_width = 36 // len(kpis) if kpis else 36
+        kpi_width = 36 // len(kpis)
         for i, (vid, _) in enumerate(kpis):
+            # Give the last KPI any remainder columns so the row fills 36.
+            col = i * kpi_width
+            span = kpi_width if i < len(kpis) - 1 else 36 - col
             elements.append({
                 "ElementId": vid,
                 "ElementType": "VISUAL",
-                "ColumnIndex": i * kpi_width,
+                "ColumnIndex": col,
                 "RowIndex": 0,
-                "ColumnSpan": kpi_width,
-                "RowSpan": 6,
+                "ColumnSpan": span,
+                "RowSpan": KPI_ROWSPAN,
             })
 
-    # Charts: paired side-by-side, 18 cols each, 12 rows tall
-    chart_row = 6 if kpis else 0
+    # Charts: 3 across, then tables span full width on their own row.
+    chart_row = KPI_ROWSPAN if kpis else 0
     chart_col = 0
     for vid, visual in charts:
-        vtype = visual["type"]
-        if vtype == "TABLE":
-            # If previous chart row has an unpaired chart, advance past it
+        if visual["type"] == "TABLE":
+            # Break out of the current chart row before a full-width table.
             if chart_col > 0:
-                chart_row += 12
+                chart_row += CHART_ROWSPAN
                 chart_col = 0
             elements.append({
                 "ElementId": vid,
@@ -1001,22 +1139,22 @@ def _build_grid_layout(prefix, sheet_def):
                 "ColumnIndex": 0,
                 "RowIndex": chart_row,
                 "ColumnSpan": 36,
-                "RowSpan": 12,
+                "RowSpan": TABLE_ROWSPAN,
             })
-            chart_row += 12
+            chart_row += TABLE_ROWSPAN
         else:
             elements.append({
                 "ElementId": vid,
                 "ElementType": "VISUAL",
                 "ColumnIndex": chart_col,
                 "RowIndex": chart_row,
-                "ColumnSpan": 18,
-                "RowSpan": 12,
+                "ColumnSpan": CHART_COLSPAN,
+                "RowSpan": CHART_ROWSPAN,
             })
-            chart_col += 18
-            if chart_col >= 36:
+            chart_col += CHART_COLSPAN
+            if chart_col >= CHARTS_PER_ROW * CHART_COLSPAN:
                 chart_col = 0
-                chart_row += 12
+                chart_row += CHART_ROWSPAN
 
     return elements
 

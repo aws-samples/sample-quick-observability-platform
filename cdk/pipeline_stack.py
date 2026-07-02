@@ -13,6 +13,7 @@ from aws_cdk import (
     aws_kinesisfirehose as firehose,
     aws_logs as logs,
     aws_events as events,
+    aws_events_targets as events_targets,
     aws_kms as kms,
     CfnOutput
 )
@@ -201,7 +202,19 @@ class PipelineStack(Stack):
                 actions=[
                     "kms:Decrypt",
                     "kms:Encrypt",
-                    "kms:GenerateDataKey"
+                    "kms:GenerateDataKey",
+                    # Firehose server-side encryption with a customer-managed CMK
+                    # creates a KMS grant via the delivery stream role, then
+                    # encrypts through that grant. Without CreateGrant the stream
+                    # is created but the CloudWatch Logs subscription filter's
+                    # test PutRecord fails to encrypt ("The grant for the CMK ...
+                    # might have been revoked or caller might not have sufficient
+                    # permissions for the CMK"). RetireGrant/ListGrants let the
+                    # grant be cleaned up when the stream is deleted.
+                    "kms:CreateGrant",
+                    "kms:RetireGrant",
+                    "kms:ListGrants",
+                    "kms:DescribeKey"
                 ],
                 resources=[self.data_lake_key.key_arn]
             )
@@ -266,6 +279,124 @@ class PipelineStack(Stack):
                     "reason": "Lambda function uses Python 3.14 which is the latest available runtime."
                 }
             ]
+        )
+
+        # ── Roster snapshot function ─────────────────────────────────────
+        # Captures the full Amazon Quick licensed-user roster (the denominator
+        # for adoption/activation rate) that activity logs cannot provide.
+        roster_lambda_role = iam.Role(
+            self,
+            "RosterSnapshotRole",
+            role_name=f"{stack_name}-RosterSnapshot-{region}",
+            assumed_by=iam.ServicePrincipal("lambda.amazonaws.com"),
+            managed_policies=[
+                iam.ManagedPolicy.from_aws_managed_policy_name(
+                    "service-role/AWSLambdaBasicExecutionRole"
+                )
+            ]
+        )
+
+        # Suppress AwsSolutions-IAM4 for AWSLambdaBasicExecutionRole
+        NagSuppressions.add_resource_suppressions(
+            roster_lambda_role,
+            [
+                {
+                    "id": "AwsSolutions-IAM4",
+                    "reason": "AWSLambdaBasicExecutionRole is AWS managed policy required for Lambda to write CloudWatch Logs. This is a standard and recommended practice."
+                }
+            ]
+        )
+
+        # List the Quick Sight user roster. ListUsers/ListNamespaces are
+        # scoped to the account's Quick Sight user and namespace resources.
+        roster_lambda_role.add_to_policy(
+            iam.PolicyStatement(
+                effect=iam.Effect.ALLOW,
+                actions=[
+                    "quicksight:ListUsers",
+                    "quicksight:ListNamespaces",
+                ],
+                resources=[
+                    f"arn:aws:quicksight:{region}:{account_id}:user/*",
+                    f"arn:aws:quicksight:{region}:{account_id}:namespace/*",
+                ]
+            )
+        )
+
+        # Write roster snapshots to the data lake (scoped to the roster prefix)
+        # and use the data lake KMS key for encryption.
+        roster_lambda_role.add_to_policy(
+            iam.PolicyStatement(
+                effect=iam.Effect.ALLOW,
+                actions=["s3:PutObject"],
+                resources=[f"{self.data_lake_bucket.bucket_arn}/cloudwatch-logs/quick-users/*"]
+            )
+        )
+        roster_lambda_role.add_to_policy(
+            iam.PolicyStatement(
+                effect=iam.Effect.ALLOW,
+                actions=["kms:Decrypt", "kms:GenerateDataKey"],
+                resources=[self.data_lake_key.key_arn]
+            )
+        )
+
+        roster_snapshot_function = lambda_.Function(
+            self,
+            "RosterSnapshotFunction",
+            function_name=f"{stack_name}-RosterSnapshot",
+            runtime=lambda_.Runtime.PYTHON_3_14,
+            handler="index.lambda_handler",
+            code=lambda_.Code.from_asset(os.path.join(lambda_base_path, "lambda/roster_snapshot")),
+            role=roster_lambda_role,
+            timeout=Duration.seconds(300),
+            memory_size=256,
+            environment_encryption=self.data_lake_key,
+            environment={
+                "DATA_LAKE_BUCKET": self.data_lake_bucket.bucket_name,
+                "IDENTITY_REGION": region,
+                "ROSTER_PREFIX": "cloudwatch-logs/quick-users",
+            }
+        )
+
+        # Suppress AwsSolutions-L1 for Lambda runtime
+        NagSuppressions.add_resource_suppressions(
+            roster_snapshot_function,
+            [
+                {
+                    "id": "AwsSolutions-L1",
+                    "reason": "Lambda function uses Python 3.14 which is the latest available runtime."
+                }
+            ]
+        )
+
+        # Suppress AwsSolutions-IAM5 for the ListUsers/PutObject wildcards.
+        NagSuppressions.add_resource_suppressions_by_path(
+            self,
+            f"/{self.stack_name}/RosterSnapshotRole/DefaultPolicy/Resource",
+            [
+                {
+                    "id": "AwsSolutions-IAM5",
+                    "reason": "quicksight:ListUsers/ListNamespaces require user/* and namespace/* since individual user ARNs are not known ahead of time; S3 PutObject is scoped to the quick-users/ prefix.",
+                    "appliesTo": [
+                        f"Resource::arn:aws:quicksight:{region}:{account_id}:user/*",
+                        f"Resource::arn:aws:quicksight:{region}:{account_id}:namespace/*",
+                        "Resource::<DataLakeBucket0256EA8E.Arn>/cloudwatch-logs/quick-users/*",
+                    ]
+                }
+            ]
+        )
+
+        # Invoke the roster snapshot daily so the licensed-user denominator
+        # stays current. Runs before the 06:00 UTC dataset refresh.
+        roster_schedule_rule = events.Rule(
+            self,
+            "RosterSnapshotSchedule",
+            rule_name=f"{stack_name}-RosterSnapshot",
+            description="Daily snapshot of the Amazon Quick user roster to the data lake",
+            schedule=events.Schedule.cron(minute="0", hour="5"),
+        )
+        roster_schedule_rule.add_target(
+            events_targets.LambdaFunction(roster_snapshot_function)
         )
 
         # Grant Lambda invoke permission to Firehose
@@ -391,6 +522,24 @@ class PipelineStack(Stack):
             )
         )
 
+        # Grant KMS to the CloudWatch Logs role. When a subscription filter
+        # delivers to a Firehose stream that uses SSE-CMK, CloudWatch Logs
+        # (assuming this role) calls GenerateDataKey on the CMK to encrypt the
+        # payload before the PutRecord. Without this, subscription filter
+        # creation fails on the test message with "Could not deliver test
+        # message ... The grant for the CMK ... might have been revoked or
+        # caller might not have sufficient permissions for the CMK".
+        cloudwatch_logs_role.add_to_policy(
+            iam.PolicyStatement(
+                effect=iam.Effect.ALLOW,
+                actions=[
+                    "kms:Decrypt",
+                    "kms:GenerateDataKey"
+                ],
+                resources=[self.data_lake_key.key_arn]
+            )
+        )
+
         # ====================================================================
         # EventBridge Rule for CloudTrail Events
         # ====================================================================
@@ -412,6 +561,23 @@ class PipelineStack(Stack):
                     "firehose:PutRecordBatch"
                 ],
                 resources=[cloudtrail_firehose.attr_arn]
+            )
+        )
+
+        # Grant KMS to the EventBridge role. The CloudTrail Firehose stream uses
+        # SSE-CMK, so EventBridge (assuming this role) must call GenerateDataKey
+        # on the data lake key to encrypt each PutRecord. Without this, every
+        # rule invocation fails silently (FailedInvocations) and no CloudTrail
+        # events ever reach S3 — the Governance dashboard stays empty even
+        # though the rule matches events. Mirrors the CloudWatch Logs role grant.
+        eventbridge_role.add_to_policy(
+            iam.PolicyStatement(
+                effect=iam.Effect.ALLOW,
+                actions=[
+                    "kms:Decrypt",
+                    "kms:GenerateDataKey"
+                ],
+                resources=[self.data_lake_key.key_arn]
             )
         )
         
@@ -554,4 +720,11 @@ class PipelineStack(Stack):
             "CloudTrailRuleName",
             value=cfn_rule.name,
             description="EventBridge rule name for CloudTrail events"
+        )
+
+        CfnOutput(
+            self,
+            "RosterSnapshotFunctionName",
+            value=roster_snapshot_function.function_name,
+            description="Lambda function that snapshots the Amazon Quick user roster"
         )
