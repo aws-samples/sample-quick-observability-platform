@@ -90,6 +90,35 @@ class LogsStack(Stack):
             )
         )
 
+        # Allow Amazon Data Firehose to use the key for delivery-stream
+        # server-side encryption (SSE-CMK). Firehose encrypts records through
+        # a grant it creates via the delivery stream role; this key-policy
+        # statement ensures the Firehose service principal itself is authorized,
+        # complementing the CreateGrant/GenerateDataKey IAM permissions on the
+        # Firehose role in the pipeline stack. The ViaService condition scopes
+        # this to Firehose usage in this region.
+        self.kms_key.add_to_resource_policy(
+            iam.PolicyStatement(
+                sid="AllowFirehoseEncryption",
+                effect=iam.Effect.ALLOW,
+                principals=[iam.ServicePrincipal("firehose.amazonaws.com")],
+                actions=[
+                    "kms:Encrypt",
+                    "kms:Decrypt",
+                    "kms:ReEncrypt*",
+                    "kms:GenerateDataKey*",
+                    "kms:DescribeKey",
+                    "kms:CreateGrant",
+                ],
+                resources=["*"],
+                conditions={
+                    "StringEquals": {
+                        "kms:ViaService": f"firehose.{region}.amazonaws.com"
+                    }
+                },
+            )
+        )
+
         # Allow Quick Sight service role to decrypt data lake objects
         self.kms_key.add_to_resource_policy(
             iam.PolicyStatement(

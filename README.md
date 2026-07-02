@@ -172,6 +172,7 @@ Runs `scripts/setup_datacatalog.py` which provisions:
   - `agent_hours_logs` — timestamp, log_group, log_stream, message_type, user_arn, subscription_type, reporting_service, usage_group, usage_hours, service_resource_arn, resource_arn, account_id, event_timestamp
   - `cloudtrail_events` — timestamp, event_id, event_name, event_source, event_type, event_category, aws_region, source_ip, user_agent, user_type, principal_id, user_name, user_arn, account_id, recipient_account_id, shared_event_id, read_only, error_code, error_message, request_parameters, response_elements, service_event_details, resources, resource_type, resource_arn
   - `index_usage_logs` — timestamp, log_group, log_stream, message_type, user_arn, consumed_index_size, source_type, source_name, source_arn, consumed_source_size, consumed_source_doc_count, resource_arn, account_id, event_timestamp
+  - `quick_users` — daily snapshots of the licensed-user roster (the adoption-rate denominator) written by the RosterSnapshot Lambda: timestamp, account_id, namespace, user_arn, user_name, email, role, identity_type, active, principal_id
 - Athena views:
   - `chat_activity` — conversations with feature classification (System Chat Agent (My Assistant), Custom Chat Agent, Flow), user name extraction, latency, surface type
   - `feedback_analysis` — user satisfaction (Useful/Not Useful), feedback reasons, free-text details, Research vs Chat source
@@ -179,6 +180,8 @@ Runs `scripts/setup_datacatalog.py` which provisions:
   - `api_audit_trail` — CloudTrail API calls categorized by feature, read vs write, error codes, caller identity
   - `querydatabase_events` — database query events from CloudTrail with datasource_id, query_id, dashboard_or_analysis_id, dataset_id, dataset_mode
   - `index_usage` — per-source storage metrics with consumed_index_size_gb, consumed_source_size_gb, consumed_source_size_mb, source_type (SPACE, KB), source_name, consumed_source_doc_count, user_name extraction
+  - `quick_users_current` — the most recent roster snapshot per user (collapses the `quick_users` history) with user_name derived from the ARN to match the activity views
+  - `user_adoption` — every licensed user LEFT JOINed against chat and agent-hours activity, so users who have never used Quick appear with `adoption_status = 'Never Used'`. Provides `chat_sessions`, `total_hours`, `first_activity_time`, `last_activity_time`, and `is_active` (AVERAGE = adoption rate). This is the denominator-aware view that answers "who has a license but has not used Quick?"
 - Lake Formation permissions (optional — prompted during setup): S3 data location registration, KMS key policy update for Lake Formation service-linked role, DATA_LOCATION_ACCESS grants, database-level grants, per-table SELECT/DESCRIBE grants for the caller and Quick Sight service role. When message content logging is enabled, the Quick Sight service role grant on `chat_logs` uses column-level exclusion to prevent access to `user_message` and `system_text_message` — the admin caller retains full access to all columns.
 
 Prompts for: AWS CLI profile, Athena database name, workgroup name, S3 location for query results, and access control mode (Lake Formation or IAM). If message content logging was enabled in Step 1, the `chat_logs` table includes `user_message` and `system_text_message` columns.
@@ -212,12 +215,14 @@ Provisions (via CDK — QuickSightStack):
   - **Agent Hours Usage** — hours by service, resource type parsed from ARN, included vs extra (queries `agent_hours_logs` table)
   - **API Audit Trail** — CloudTrail API calls and service events categorized by feature (queries `cloudtrail_events` table)
   - **Index Usage** — per-source storage metrics, consumed index size, source type breakdown (queries `index_usage` view)
+  - **User Adoption** — full licensed roster joined against activity, including never-used users, with adoption rate, chat sessions, agent hours, and first/last activity (queries `user_adoption` view)
 - Analysis and dashboard with date range parameter controls (StartDate, EndDate) and per-sheet time range filters, each sheet with a detail table and DATA_POINT_CLICK filter actions (clicking any chart element filters the detail table on the same sheet):
   - **Chat Agents Usage** — Active Users KPI, Total Chat Sessions KPI, User Adoption Trend (line), Chat Sessions by Feature (bar), Top Users by Chat Sessions (bar), Feature Adoption Over Time (line, grouped by feature), Sessions by Status (bar), Chat Session Details (table)
   - **Hours Spent on Research, Flow, Automation** — Total Agent Hours KPI, Agent Hours by Service (pie), Top Users by Agent Hours (bar), Included vs Extra Hours (pie), Agent Hours Trend by Service (line, grouped by service), Agent Hours Details (table)
   - **User Feedback** — Satisfaction Distribution (pie), Top Feedback Reasons (bar), Feedback Details (table)
   - **Governance & Admin Activity** — API Activity by Feature (bar), API Callers by Identity Type (pie), Recent API Operations (table)
   - **Index Storage Usage** — Total Index Size KPI (GB), Storage by Source Type (pie), Index Storage Trend (line), Top Knowledge Bases by Size (bar), Top Spaces by Size (bar), Top Users by Storage (bar), All Sources Detail (table)
+  - **License Adoption** — Licensed Users KPI, Active Users KPI, Adoption Rate KPI (%), Active vs Never Used (pie), Adoption by Role (bar, grouped), New Active Users Over Time (line, by first activity), Unused Licenses (table, filtered to never-used users), All Licensed Users (table)
 
 Uses saved AWS CLI profile, Athena database name, and workgroup from previous steps (prompts only if not saved). Auto-detects Quick Sight owner from caller identity (prompts for Quick Sight user ARN if auto-detection fails).
 
@@ -339,7 +344,9 @@ aws events describe-rule --name {stackname}-CloudTrailEvents --query State
 
 ### Validate Athena (after Step 3)
 
-Query the `chat_logs`, `feedback_logs`, `agent_hours_logs`, `cloudtrail_events`, and `index_usage_logs` tables in the Athena console to verify data is flowing. Adjust the `year`/`month` partition values to match when you generated activity. Also verify the pre-built views (`chat_activity`, `feedback_analysis`, `agent_hours_usage`, `api_audit_trail`, `querydatabase_events`, `index_usage`) return results.
+Query the `chat_logs`, `feedback_logs`, `agent_hours_logs`, `cloudtrail_events`, and `index_usage_logs` tables in the Athena console to verify data is flowing. Adjust the `year`/`month` partition values to match when you generated activity. Also verify the pre-built views (`chat_activity`, `feedback_analysis`, `agent_hours_usage`, `api_audit_trail`, `querydatabase_events`, `index_usage`, `quick_users_current`, `user_adoption`) return results.
+
+> **Roster snapshot:** The `quick_users` table is populated by the `{stackname}-RosterSnapshot` Lambda, which runs daily (05:00 UTC) and can be invoked manually to backfill immediately: `aws lambda invoke --function-name {stackname}-RosterSnapshot /dev/stdout`. Until it has run at least once, `quick_users_current` is empty and `user_adoption` returns no rows (adoption rate needs the licensed-user denominator).
 
 ### Example queries
 
@@ -373,6 +380,20 @@ SELECT api_feature, read_or_write, COUNT(*) AS count
 FROM {database}.api_audit_trail
 GROUP BY api_feature, read_or_write
 ORDER BY count DESC;
+
+-- License adoption rate (active users / all licensed users)
+SELECT COUNT(*) AS licensed_users,
+       SUM(is_active) AS active_users,
+       ROUND(AVG(is_active) * 100.0, 1) AS adoption_rate_pct
+FROM {database}.user_adoption;
+
+-- Unused licenses: users who have never used Quick
+SELECT user_name, email, role
+FROM {database}.user_adoption
+WHERE adoption_status = 'Never Used'
+ORDER BY user_name;
+-- For a specific period (e.g. "who didn't use Quick last month?"),
+-- see sql/query_unused_licenses.sql.
 
 -- Top sources by consumed storage size (index usage)
 SELECT source_name, source_type,
@@ -414,7 +435,7 @@ ORDER BY source_size_gb DESC;
 ├── cdk/                               # AWS CDK infrastructure
 │   ├── app.py                         # CDK app entry point (cdk-nag enabled)
 │   ├── logs_stack.py                  # LogsStack: KMS key, CloudWatch Log Groups, vended logs delivery
-│   ├── pipeline_stack.py              # PipelineStack: S3, Firehose, Lambda, EventBridge, subscription filters
+│   ├── pipeline_stack.py              # PipelineStack: S3, Firehose, Lambda, EventBridge, subscription filters, roster snapshot
 │   ├── dashboard_stack.py             # QuickSightStack: theme, data source, datasets, analysis, dashboard
 │   ├── requirements.txt               # Python dependencies for CDK
 │   ├── cdk.json                       # CDK configuration
@@ -424,8 +445,11 @@ ORDER BY source_size_gb DESC;
 │   ├── log_transform/
 │   │   ├── index.py                   # Chat, feedback, agent hours, index usage transform
 │   │   └── README.md
-│   └── cloudtrail_transform/
-│       ├── index.py                   # CloudTrail event transform
+│   ├── cloudtrail_transform/
+│   │   ├── index.py                   # CloudTrail event transform
+│   │   └── README.md
+│   └── roster_snapshot/
+│       ├── index.py                   # Snapshots the Quick user roster (adoption denominator) to S3
 │       └── README.md
 │
 ├── sql/                               # Athena DDL statements
@@ -434,12 +458,16 @@ ORDER BY source_size_gb DESC;
 │   ├── create_agent_hours_logs_table.sql
 │   ├── create_cloudtrail_events_table.sql
 │   ├── create_index_usage_logs_table.sql
+│   ├── create_quick_users_table.sql
 │   ├── create_chat_activity_view.sql
 │   ├── create_feedback_analysis_view.sql
 │   ├── create_agent_hours_usage_view.sql
 │   ├── create_api_audit_trail_view.sql
 │   ├── create_querydatabase_events_view.sql
-│   └── create_index_usage_view.sql
+│   ├── create_index_usage_view.sql
+│   ├── create_quick_users_current_view.sql
+│   ├── create_user_adoption_view.sql
+│   └── query_unused_licenses.sql      # Ad-hoc: users with no activity in a given period
 │
 ├── scripts/                           # Deployment helper scripts
 │   ├── setup_datacatalog.py           # Creates Glue database, Athena tables/views, Lake Formation

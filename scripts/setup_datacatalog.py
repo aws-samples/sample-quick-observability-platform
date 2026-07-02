@@ -37,8 +37,13 @@ TABLES = [
     "agent_hours_logs",
     "cloudtrail_events",
     "index_usage_logs",
+    "quick_users",
 ]
 
+# Order matters: views are created in sequence and later views depend on
+# earlier ones. quick_users_current reads the quick_users table, and
+# user_adoption joins quick_users_current with chat_activity and
+# agent_hours_usage, so both must appear after those views.
 VIEWS = [
     "chat_activity",
     "feedback_analysis",
@@ -46,6 +51,8 @@ VIEWS = [
     "api_audit_trail",
     "querydatabase_events",
     "index_usage",
+    "quick_users_current",
+    "user_adoption",
 ]
 
 
